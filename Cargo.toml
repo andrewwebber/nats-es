@@ -1,14 +1,13 @@
 [package]
 name = "nats-es"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
 async-nats = "0"
-async-trait = "0.1"
-cqrs-es = "0.4"
+cqrs-es = "0.5"
 futures = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0", features = ["env-filter"] }

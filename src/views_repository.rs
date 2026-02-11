@@ -1,7 +1,6 @@
 use std::marker::PhantomData;
 
 use async_nats::Client;
-use async_trait::async_trait;
 use cqrs_es::{
     persist::{PersistenceError, ViewContext, ViewRepository},
     Aggregate, View,
@@ -48,7 +47,6 @@ pub struct NatsView {
     pub payload: Value,
 }
 
-#[async_trait]
 impl<V, A> ViewRepository<V, A> for NatsViewRepository<V, A>
 where
     V: View<A>,
@@ -56,7 +54,7 @@ where
 {
     /// Returns the current view instance.
     async fn load(&self, view_id: &str) -> Result<Option<V>, PersistenceError> {
-        let key = format!("{}.{view_id}", A::aggregate_type());
+        let key = format!("{}.{view_id}", A::TYPE);
         debug!("load view '{key}'");
         let jetstream = async_nats::jetstream::with_domain(self.client.clone(), &self.domain);
         let kv = jetstream
@@ -88,7 +86,7 @@ where
         &self,
         view_id: &str,
     ) -> Result<Option<(V, ViewContext)>, PersistenceError> {
-        let key = format!("{}.{view_id}", A::aggregate_type());
+        let key = format!("{}.{view_id}", A::TYPE);
         debug!("load_with_context - '{key}'");
 
         let jetstream = async_nats::jetstream::with_domain(self.client.clone(), &self.domain);
@@ -139,7 +137,7 @@ where
             payload,
         };
 
-        let key = format!("{}.{}", A::aggregate_type(), &view.view_instance_id);
+        let key = format!("{}.{}", A::TYPE, &view.view_instance_id);
         debug!("update_view - {view:#?}");
         let jetstream = async_nats::jetstream::with_domain(self.client.clone(), &self.domain);
         jetstream

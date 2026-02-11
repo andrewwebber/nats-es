@@ -3,14 +3,13 @@ use std::{collections::BTreeMap, time::Duration};
 use async_nats::{
     jetstream::{
         consumer::pull,
-        context::{CreateStreamError, Publish},
-        message::StreamMessage,
+        context::CreateStreamError,
+        message::{PublishMessage, StreamMessage},
         response::Response,
         stream::{Config, DirectGetErrorKind},
     },
     Client,
 };
-use async_trait::async_trait;
 use cqrs_es::{
     persist::{
         PersistedEventRepository, PersistenceError, ReplayStream, SerializedEvent,
@@ -117,7 +116,6 @@ impl NatsEventStore {
     }
 }
 
-#[async_trait]
 impl PersistedEventRepository for NatsEventStore {
     /// Returns all events for a single aggregate instance.
     async fn get_events<A: Aggregate>(
@@ -131,7 +129,7 @@ impl PersistedEventRepository for NatsEventStore {
         let jetstream =
             async_nats::jetstream::with_domain(self.client.clone(), &self.options.domain);
 
-        let filter_subject = format!("events.{}.{aggregate_id}", A::aggregate_type());
+        let filter_subject = format!("events.{}.{aggregate_id}", A::TYPE);
         debug!("looking for subject '{filter_subject}'",);
         let response: Response<Info> = jetstream
             .request(
@@ -368,7 +366,7 @@ impl PersistedEventRepository for NatsEventStore {
 
             let nats_event = serde_json::to_vec_pretty(&nats_event)?;
 
-            let mut publish = Publish::build()
+            let mut publish = PublishMessage::build()
                 .payload(nats_event.into())
                 .header("event_sequence", format!("{event_sequence}").as_str())
                 .header("event_type", event_type.as_str());
@@ -416,7 +414,7 @@ impl PersistedEventRepository for NatsEventStore {
             Response::Ok(r) => r,
         };
 
-        let filter_subject = format!("events.{}.{}", A::aggregate_type(), aggregate_id);
+        let filter_subject = format!("events.{}.{}", A::TYPE, aggregate_id);
         let found = info.state.subjects.get(&filter_subject);
         if found.is_some() {
             let consumer = stream

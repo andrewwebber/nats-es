@@ -6,8 +6,8 @@ use std::{
 use tokio::runtime::Runtime;
 
 use async_nats::ConnectOptions;
-use async_trait::async_trait;
 use cqrs_es::{
+    event_sink::EventSink,
     persist::{GenericQuery, PersistedEventStore, ViewRepository},
     test::TestFramework,
     Aggregate, CqrsFramework, DomainEvent, Query, View,
@@ -101,30 +101,28 @@ pub struct BankAccount {
     balance: f64,
 }
 
-#[async_trait]
 impl Aggregate for BankAccount {
     type Command = BankAccountCommand;
     type Event = BankAccountEvent;
     type Error = BankAccountError;
     type Services = BankAccountServices;
 
-    // This identifier should be unique to the system.
-    fn aggregate_type() -> String {
-        "account".to_string()
-    }
+    const TYPE: &'static str = "account";
 
     async fn handle(
-        &self,
+        &mut self,
         command: Self::Command,
         _services: &Self::Services,
-    ) -> Result<Vec<Self::Event>, Self::Error> {
+        sink: &EventSink<Self>,
+    ) -> Result<(), Self::Error> {
         match command {
             BankAccountCommand::DepositMoney { amount } => {
                 let balance = self.balance + amount;
-                Ok(vec![BankAccountEvent::CustomerDepositedMoney {
-                    amount,
-                    balance,
-                }])
+                sink.write(
+                    BankAccountEvent::CustomerDepositedMoney { amount, balance },
+                    self,
+                )
+                .await;
             }
             BankAccountCommand::WriteCheck {
                 check_number,
@@ -132,14 +130,19 @@ impl Aggregate for BankAccount {
             } => {
                 let balance = self.balance + amount;
 
-                Ok(vec![BankAccountEvent::CustomerWroteCheck {
-                    check_number,
-                    amount,
-                    balance,
-                }])
+                sink.write(
+                    BankAccountEvent::CustomerWroteCheck {
+                        check_number,
+                        amount,
+                        balance,
+                    },
+                    self,
+                )
+                .await;
             }
-            _ => Ok(vec![]),
-        }
+            _ => (),
+        };
+        Ok(())
     }
 
     fn apply(&mut self, event: Self::Event) {
@@ -242,7 +245,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
             client.clone(),
             NatsEventStoreOptions {
                 stream_name: "events_bank".to_string(),
-                aggregate_types: vec![BankAccount::aggregate_type()],
+                aggregate_types: vec![BankAccount::TYPE.to_string()],
                 replicas: config.nats_replicas,
                 domain: config.nats_domain.to_owned(),
             },
