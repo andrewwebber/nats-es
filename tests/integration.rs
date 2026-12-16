@@ -5,10 +5,10 @@ use std::{
 
 use async_nats::ConnectOptions;
 use cqrs_es::{
+    Aggregate, CqrsFramework, DomainEvent, Query, View,
     event_sink::EventSink,
     persist::{GenericQuery, PersistedEventStore, ViewRepository},
     test::TestFramework,
-    Aggregate, CqrsFramework, DomainEvent, Query, View,
 };
 use nats_es::{
     event_repository::{NatsEventStore, NatsEventStoreOptions},
@@ -174,7 +174,7 @@ pub struct BankView {
 
 impl View<BankAccount> for BankView {
     fn update(&mut self, event: &cqrs_es::EventEnvelope<BankAccount>) {
-        println!("updating bankview {:#?}", &event.payload);
+        println!("updating bankview {:#?}", event.payload);
         match &event.payload {
             BankAccountEvent::CustomerDepositedMoney { amount: _, balance } => {
                 self.balance = *balance

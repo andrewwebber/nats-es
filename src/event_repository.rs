@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use async_nats::{
+    Client,
     jetstream::{
         consumer::pull,
         context::CreateStreamError,
@@ -8,35 +9,41 @@ use async_nats::{
         response::Response,
         stream::{Config, DirectGetErrorKind},
     },
-    Client,
 };
 use cqrs_es::{
+    Aggregate,
     persist::{
-        PersistedEventRepository, PersistenceError, ReplayStream, SerializedEvent,
+        PersistedEventRepository, PersistenceError, ReplayFeed, ReplayStream, SerializedEvent,
         SerializedSnapshot,
     },
-    Aggregate,
 };
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tracing::{debug, info, warn};
 
+/// Omits default-valued fields in JetStream stream-info serialization.
 fn is_default<T: Default + Eq>(t: &T) -> bool {
     t == &T::default()
 }
 
+/// Relevant fields in a JetStream stream-info response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Info {
+    /// Response type discriminator.
     #[serde(rename = "type")]
     ty: String,
+    /// Subject counts in the stream.
     state: State,
 }
 
+/// Per-subject stream counts returned by JetStream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct State {
+    /// Number of subjects in the response.
     #[serde(default, skip_serializing_if = "is_default")]
     pub num_subjects: usize,
+    /// Message count keyed by subject.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub subjects: BTreeMap<String, usize>,
 }
@@ -93,7 +100,9 @@ pub struct NatsEventStoreOptions {
 
 #[derive(Debug, Clone)]
 pub struct NatsEventStore {
+    /// Client used to access JetStream.
     client: Client,
+    /// Stream and domain configuration.
     options: NatsEventStoreOptions,
 }
 
@@ -387,98 +396,41 @@ impl PersistedEventRepository for NatsEventStore {
         Ok(())
     }
 
-    /// Streams all events for an aggregate instance.
+    /// Streams the initial backlog for a single aggregate instance.
     async fn stream_events<A: Aggregate>(
         &self,
         aggregate_id: &str,
     ) -> Result<ReplayStream, PersistenceError> {
-        info!("stream events {aggregate_id}");
-        let (mut feed, st) = ReplayStream::new(1000);
         let jetstream =
             async_nats::jetstream::with_domain(self.client.clone(), &self.options.domain);
-
         let stream = jetstream
             .get_stream(&self.options.stream_name)
             .await
             .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
-
-        let response: Response<Info> = jetstream
-            .request(
-                format!("STREAM.INFO.{}", self.options.stream_name),
-                &json!( {"offset":0,"subjects_filter":">"}),
-            )
+        let consumer = stream
+            .create_consumer(pull::OrderedConfig {
+                filter_subject: format!("events.{}.{}", A::TYPE, aggregate_id),
+                ..Default::default()
+            })
             .await
             .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
-        let info = match response {
-            Response::Err { error } => Err(PersistenceError::ConnectionError(Box::new(error)))?,
-            Response::Ok(r) => r,
-        };
-
-        let filter_subject = format!("events.{}.{}", A::TYPE, aggregate_id);
-        let found = info.state.subjects.get(&filter_subject);
-        if found.is_some() {
-            let consumer = stream
-                .get_or_create_consumer(
-                    "pull",
-                    pull::OrderedConfig {
-                        filter_subject,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
-
-            let mut messages = consumer
-                .messages()
-                .await
-                .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
-
-            tokio::spawn(async move {
-                while let Some(message) = messages.next().await {
-                    if let Ok(message) = message {
-                        if let Ok(NatsSerializedEvent {
-                            aggregate_id,
-                            sequence,
-                            aggregate_type,
-                            event_type,
-                            event_version,
-                            payload,
-                            metadata,
-                        }) = serde_json::from_slice(&message.payload)
-                        {
-                            let e = SerializedEvent::new(
-                                aggregate_id,
-                                sequence,
-                                aggregate_type,
-                                event_type,
-                                event_version,
-                                payload,
-                                metadata,
-                            );
-
-                            feed.push(Ok(e)).await.unwrap();
-                            message.ack().await.unwrap();
-                        }
-                    }
-                }
-            });
-        }
-
-        Ok(st)
+        #[cfg(test)]
+        tests::pause_after_count(
+            &self.options.stream_name,
+            consumer.cached_info().num_pending,
+        )
+        .await;
+        replay_backlog(consumer).await
     }
 
-    /// Streams all events for an aggregate type.
+    /// Streams the initial backlog across the configured stream.
     async fn stream_all_events<A: Aggregate>(&self) -> Result<ReplayStream, PersistenceError> {
-        info!("stream all events");
-        let (mut feed, st) = ReplayStream::new(1000);
         let jetstream =
             async_nats::jetstream::with_domain(self.client.clone(), &self.options.domain);
-
         let stream = jetstream
             .get_stream(&self.options.stream_name)
             .await
             .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
-
         let consumer = stream
             .create_consumer(pull::OrderedConfig {
                 replay_policy: async_nats::jetstream::consumer::ReplayPolicy::Instant,
@@ -486,67 +438,262 @@ impl PersistedEventRepository for NatsEventStore {
             })
             .await
             .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
+        #[cfg(test)]
+        tests::pause_after_count(
+            &self.options.stream_name,
+            consumer.cached_info().num_pending,
+        )
+        .await;
+        replay_backlog(consumer).await
+    }
+}
 
-        let mut pending = consumer.cached_info().num_pending;
-        info!("retrieving {pending} messages ");
+/// Maximum time to wait for the next backlog message, excluding downstream processing.
+const REPLAY_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 
-        if pending > 0 {
-            let mut messages = consumer
-                .messages()
+/// Wait for one item, treating an incomplete or stalled stream as a replay failure.
+async fn next_replay_item<S: futures::Stream + Unpin>(
+    messages: &mut S,
+    timeout: Duration,
+) -> Result<S::Item, PersistenceError> {
+    match tokio::time::timeout(timeout, messages.next()).await {
+        Ok(Some(item)) => Ok(item),
+        Ok(None) => Err(PersistenceError::ConnectionError(Box::new(
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "replay stream ended before the initial backlog was delivered",
+            ),
+        ))),
+        Err(error) => Err(PersistenceError::ConnectionError(Box::new(error))),
+    }
+}
+
+/// Deliver exactly the consumer creation backlog; surface errors rather than partial success.
+async fn replay_backlog(
+    consumer: async_nats::jetstream::consumer::Consumer<pull::OrderedConfig>,
+) -> Result<ReplayStream, PersistenceError> {
+    let pending = consumer.cached_info().num_pending;
+    let (feed, stream) = ReplayStream::new(1000);
+    if pending == 0 {
+        return Ok(stream);
+    }
+    let messages = consumer
+        .messages()
+        .await
+        .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?
+        .then(|message| async move {
+            let message = message.map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
+            let event: NatsSerializedEvent = serde_json::from_slice(&message.payload)?;
+            message
+                .ack()
                 .await
-                .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
+                .map_err(PersistenceError::UnknownError)?;
+            Ok(SerializedEvent::new(
+                event.aggregate_id,
+                event.sequence,
+                event.aggregate_type,
+                event.event_type,
+                event.event_version,
+                event.payload,
+                event.metadata,
+            ))
+        });
+    tokio::spawn(forward_replay(feed, messages, pending, REPLAY_IDLE_TIMEOUT));
+    Ok(stream)
+}
 
-            tokio::spawn(async move {
-                while let Some(message) = messages.next().await {
-                    match message {
-                        Ok(message) => {
-                            if let Ok(NatsSerializedEvent {
-                                aggregate_id,
-                                sequence,
-                                aggregate_type,
-                                event_type,
-                                event_version,
-                                payload,
-                                metadata,
-                            }) = serde_json::from_slice(&message.payload)
-                            {
-                                let e = SerializedEvent::new(
-                                    aggregate_id,
-                                    sequence,
-                                    aggregate_type,
-                                    event_type,
-                                    event_version,
-                                    payload,
-                                    metadata,
-                                );
-
-                                feed.push(Ok(e)).await.unwrap();
-                                message.ack().await.unwrap();
-                            }
-                        }
-                        Err(e) => feed
-                            .push(Err(PersistenceError::UnknownError(Box::new(e))))
-                            .await
-                            .unwrap(),
-                    }
-
-                    pending -= 1;
-                    if pending == 0 {
-                        break;
-                    }
-                }
-            });
+/// Forward the expected backlog or one terminal error, including on incomplete streams.
+async fn forward_replay<S>(mut feed: ReplayFeed, messages: S, pending: u64, timeout: Duration)
+where
+    S: futures::Stream<Item = Result<SerializedEvent, PersistenceError>>,
+{
+    let mut messages = Box::pin(messages);
+    for _ in 0..pending {
+        let result = match next_replay_item(&mut messages, timeout).await {
+            Ok(result) => result,
+            Err(error) => Err(error),
+        };
+        let failed = result.is_err();
+        if feed.push(result).await.is_err() || failed {
+            break;
         }
-
-        Ok(st)
     }
 }
 
 #[cfg(test)]
+#[path = "replay_public_tests.rs"]
+mod replay_public_tests;
+
+#[cfg(test)]
 mod tests {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+    };
+    use tokio::sync::oneshot;
     use tracing::debug;
 
-    use super::Info;
+    type Gate = (oneshot::Sender<u64>, oneshot::Receiver<()>);
+    static GATES: OnceLock<Mutex<HashMap<String, Gate>>> = OnceLock::new();
+
+    pub(super) fn register_gate(name: String) -> (oneshot::Receiver<u64>, oneshot::Sender<()>) {
+        let (count_tx, count_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        assert!(
+            GATES
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap()
+                .insert(name, (count_tx, resume_rx))
+                .is_none()
+        );
+        (count_rx, resume_tx)
+    }
+
+    pub(super) async fn pause_after_count(name: &str, count: u64) {
+        let gate = GATES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .remove(name);
+        if let Some((count_tx, resume_rx)) = gate {
+            let _ = count_tx.send(count);
+            let _ = resume_rx.await;
+        }
+    }
+
+    use super::{Info, forward_replay, next_replay_item};
+    use cqrs_es::{
+        doc::{MyAggregate, MyEvents},
+        persist::{ReplayStream, SerializedEvent},
+    };
+    use futures::StreamExt;
+    use serde_json::json;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn incomplete_backlogs_emit_error_after_partial_replay() {
+        // Both public replay paths use this same forwarding loop. Exercise both a
+        // stalled source and a prematurely closed source after one valid event.
+        for stalled in [true, false] {
+            let event = SerializedEvent::new(
+                "one".into(),
+                1,
+                "MyAggregate".into(),
+                "SomethingWasDone".into(),
+                "0.1.0".into(),
+                json!(MyEvents::SomethingWasDone),
+                json!({}),
+            );
+            let source = futures::stream::iter(vec![Ok(event)])
+                .chain(futures::stream::pending().take(if stalled { 1 } else { 0 }));
+            let (feed, mut replay) = ReplayStream::new(2);
+            tokio::spawn(forward_replay(feed, source, 2, Duration::from_millis(20)));
+            let first =
+                tokio::time::timeout(Duration::from_secs(1), replay.next::<MyAggregate>(&[]))
+                    .await
+                    .unwrap();
+            assert_eq!(first.unwrap().unwrap().sequence, 1);
+            let error =
+                tokio::time::timeout(Duration::from_secs(1), replay.next::<MyAggregate>(&[]))
+                    .await
+                    .unwrap();
+            match error.unwrap().unwrap_err() {
+                cqrs_es::persist::PersistenceError::ConnectionError(error) if stalled => {
+                    assert!(
+                        error
+                            .downcast_ref::<tokio::time::error::Elapsed>()
+                            .is_some()
+                    );
+                }
+                cqrs_es::persist::PersistenceError::ConnectionError(error) => {
+                    assert_eq!(
+                        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                    );
+                }
+                other => panic!("unexpected replay error: {other}"),
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), replay.next::<MyAggregate>(&[]))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_or_closed_replay_is_an_error() {
+        let mut stalled = futures::stream::pending::<()>();
+        assert!(
+            next_replay_item(&mut stalled, Duration::from_millis(10))
+                .await
+                .is_err()
+        );
+        let mut closed = futures::stream::empty::<()>();
+        assert!(
+            next_replay_item(&mut closed, Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn both_consumer_modes_report_withheld_backlog() {
+        use async_nats::jetstream::{consumer::pull, stream::Config};
+        let (_server, client) = super::replay_public_tests::server::Server::start()
+            .connect()
+            .await;
+        let js = async_nats::jetstream::with_domain(client, "leaf");
+        let stream = js
+            .create_stream(Config {
+                name: format!("replay_{}", uuid::Uuid::new_v4().simple()),
+                subjects: vec!["events.>".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for filter in ["events.MyAggregate.one", ""] {
+            js.publish("events.MyAggregate.one", "{}".into())
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+            let consumer = stream
+                .create_consumer(pull::OrderedConfig {
+                    filter_subject: filter.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(consumer.cached_info().num_pending, 1);
+            // Remove the expected message only after the server has reported its count.
+            stream.purge().await.unwrap();
+            let mut replay = super::replay_backlog(consumer).await.unwrap();
+            let error =
+                tokio::time::timeout(Duration::from_secs(4), replay.next::<MyAggregate>(&[]))
+                    .await
+                    .unwrap();
+            match error.unwrap().unwrap_err() {
+                cqrs_es::persist::PersistenceError::ConnectionError(error) => {
+                    assert!(
+                        error
+                            .downcast_ref::<tokio::time::error::Elapsed>()
+                            .is_some(),
+                        "filter {filter:?}: {error}"
+                    );
+                }
+                other => panic!("unexpected replay error for {filter:?}: {other}"),
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), replay.next::<MyAggregate>(&[]))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn test_deser_state() {
@@ -554,7 +701,7 @@ mod tests {
         let info: Info = serde_json::from_str(content).unwrap();
         debug!("{info:#?}");
 
-        let content ="{\"type\":\"io.nats.jetstream.api.v1.stream_info_response\",\"total\":0,\"offset\":0,\"limit\":0,\"config\":{\"name\":\"events\",\"subjects\":[\"events.*\"],\"retention\":\"limits\",\"max_consumers\":-1,\"max_msgs\":-1,\"max_bytes\":-1,\"max_age\":0,\"max_msgs_per_subject\":-1,\"max_msg_size\":-1,\"discard\":\"old\",\"storage\":\"file\",\"num_replicas\":1,\"duplicate_window\":120000000000,\"compression\":\"none\",\"allow_direct\":true,\"mirror_direct\":false,\"sealed\":false,\"deny_delete\":false,\"deny_purge\":false,\"allow_rollup_hdrs\":false,\"consumer_limits\":{}},\"created\":\"2024-03-12T09:24:34.51844732Z\",\"state\":{\"messages\":0,\"bytes\":0,\"first_seq\":0,\"first_ts\":\"0001-01-01T00:00:00Z\",\"last_seq\":0,\"last_ts\":\"0001-01-01T00:00:00Z\",\"consumer_count\":0},\"cluster\":{\"name\":\"test-cluster\",\"leader\":\"test-cluster1\"},\"ts\":\"2024-03-12T09:25:53.405004504Z\"}";
+        let content = "{\"type\":\"io.nats.jetstream.api.v1.stream_info_response\",\"total\":0,\"offset\":0,\"limit\":0,\"config\":{\"name\":\"events\",\"subjects\":[\"events.*\"],\"retention\":\"limits\",\"max_consumers\":-1,\"max_msgs\":-1,\"max_bytes\":-1,\"max_age\":0,\"max_msgs_per_subject\":-1,\"max_msg_size\":-1,\"discard\":\"old\",\"storage\":\"file\",\"num_replicas\":1,\"duplicate_window\":120000000000,\"compression\":\"none\",\"allow_direct\":true,\"mirror_direct\":false,\"sealed\":false,\"deny_delete\":false,\"deny_purge\":false,\"allow_rollup_hdrs\":false,\"consumer_limits\":{}},\"created\":\"2024-03-12T09:24:34.51844732Z\",\"state\":{\"messages\":0,\"bytes\":0,\"first_seq\":0,\"first_ts\":\"0001-01-01T00:00:00Z\",\"last_seq\":0,\"last_ts\":\"0001-01-01T00:00:00Z\",\"consumer_count\":0},\"cluster\":{\"name\":\"test-cluster\",\"leader\":\"test-cluster1\"},\"ts\":\"2024-03-12T09:25:53.405004504Z\"}";
         let info: Info = serde_json::from_str(content).unwrap();
         debug!("{info:#?}");
     }

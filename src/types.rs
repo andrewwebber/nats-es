@@ -1,4 +1,4 @@
-use cqrs_es::{persist::PersistedEventStore, CqrsFramework};
+use cqrs_es::{CqrsFramework, persist::PersistedEventStore};
 
 use super::event_repository::NatsEventStore;
 
