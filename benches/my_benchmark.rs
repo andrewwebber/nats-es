@@ -1,4 +1,4 @@
-use criterion::{criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use std::{
     fmt::{Display, Formatter},
     sync::Arc,
@@ -7,10 +7,10 @@ use tokio::runtime::Runtime;
 
 use async_nats::ConnectOptions;
 use cqrs_es::{
+    Aggregate, CqrsFramework, DomainEvent, Query, View,
     event_sink::EventSink,
     persist::{GenericQuery, PersistedEventStore, ViewRepository},
     test::TestFramework,
-    Aggregate, CqrsFramework, DomainEvent, Query, View,
 };
 use nats_es::{
     event_repository::{NatsEventStore, NatsEventStoreOptions},
@@ -82,12 +82,13 @@ impl From<&str> for BankAccountError {
 
 pub struct BankAccountServices;
 
+#[allow(dead_code)]
 impl BankAccountServices {
-    async fn atm_withdrawal(&self, _atm_id: &str, _amount: f64) -> Result<(), AtmError> {
+    pub async fn atm_withdrawal(&self, _atm_id: &str, _amount: f64) -> Result<(), AtmError> {
         Ok(())
     }
 
-    async fn validate_check(&self, _account: &str, _check: &str) -> Result<(), CheckingError> {
+    pub async fn validate_check(&self, _account: &str, _check: &str) -> Result<(), CheckingError> {
         Ok(())
     }
 }
@@ -175,7 +176,7 @@ pub struct BankView {
 
 impl View<BankAccount> for BankView {
     fn update(&mut self, event: &cqrs_es::EventEnvelope<BankAccount>) {
-        println!("updating bankview {:#?}", &event.payload);
+        println!("updating bankview {:#?}", event.payload);
         match &event.payload {
             BankAccountEvent::CustomerDepositedMoney { amount: _, balance } => {
                 self.balance = *balance
@@ -193,6 +194,7 @@ impl View<BankAccount> for BankView {
     }
 }
 
+#[allow(dead_code)]
 type AccountTestFramework = TestFramework<BankAccount>;
 
 #[test]
