@@ -1,4 +1,4 @@
-use criterion::{criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use std::{
     fmt::{Display, Formatter},
     sync::Arc,
@@ -7,10 +7,10 @@ use tokio::runtime::Runtime;
 
 use async_nats::ConnectOptions;
 use cqrs_es::{
+    Aggregate, CqrsFramework, DomainEvent, Query, View,
     event_sink::EventSink,
     persist::{GenericQuery, PersistedEventStore, ViewRepository},
     test::TestFramework,
-    Aggregate, CqrsFramework, DomainEvent, Query, View,
 };
 use nats_es::{
     event_repository::{NatsEventStore, NatsEventStoreOptions},

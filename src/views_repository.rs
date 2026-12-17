@@ -2,8 +2,8 @@ use std::marker::PhantomData;
 
 use async_nats::Client;
 use cqrs_es::{
-    persist::{PersistenceError, ViewContext, ViewRepository},
     Aggregate, View,
+    persist::{PersistenceError, ViewContext, ViewRepository},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -137,7 +137,7 @@ where
             payload,
         };
 
-        let key = format!("{}.{}", A::TYPE, &view.view_instance_id);
+        let key = format!("{}.{}", A::TYPE, view.view_instance_id);
         debug!("update_view - {view:#?}");
         let jetstream = async_nats::jetstream::with_domain(self.client.clone(), &self.domain);
         jetstream

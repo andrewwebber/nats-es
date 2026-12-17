@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use async_nats::{
+    Client,
     jetstream::{
         consumer::pull,
         context::CreateStreamError,
@@ -8,18 +9,17 @@ use async_nats::{
         response::Response,
         stream::{Config, DirectGetErrorKind},
     },
-    Client,
 };
 use cqrs_es::{
+    Aggregate,
     persist::{
         PersistedEventRepository, PersistenceError, ReplayStream, SerializedEvent,
         SerializedSnapshot,
     },
-    Aggregate,
 };
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tracing::{debug, info, warn};
 
 fn is_default<T: Default + Eq>(t: &T) -> bool {
@@ -160,8 +160,12 @@ impl PersistedEventRepository for NatsEventStore {
                 .await
                 .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
 
-            let mut pending = consumer.cached_info().num_pending;
+            let pending = consumer.cached_info().num_pending;
             debug!("retrieving {pending} messages for '{aggregate_id}'");
+
+            if pending == 0 {
+                return Ok(results);
+            }
 
             let mut messages = consumer
                 .messages()
@@ -169,14 +173,17 @@ impl PersistedEventRepository for NatsEventStore {
                 .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
 
             debug!("looping over messages for '{aggregate_id}'");
-            while let Some(Ok(message)) =
-                tokio::time::timeout(Duration::from_secs(1), messages.next())
-                    .await
-                    .map_err(|e| {
-                        warn!("{e}");
-                        PersistenceError::OptimisticLockError
-                    })?
+            let mut remaining = pending;
+            while let Some(result) = tokio::time::timeout(Duration::from_secs(5), messages.next())
+                .await
+                .map_err(|_| {
+                    PersistenceError::ConnectionError(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "get_events timed out",
+                    )))
+                })?
             {
+                let message = result.map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
                 let NatsSerializedEvent {
                     aggregate_id,
                     sequence,
@@ -201,8 +208,8 @@ impl PersistedEventRepository for NatsEventStore {
                     .ack()
                     .await
                     .map_err(PersistenceError::UnknownError)?;
-                pending -= 1;
-                if pending == 0 {
+                remaining = remaining.saturating_sub(1);
+                if remaining == 0 {
                     break;
                 }
             }
@@ -246,37 +253,66 @@ impl PersistedEventRepository for NatsEventStore {
                 .await
                 .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
 
+            let pending = consumer.cached_info().num_pending;
+            debug!("get_last_events: {pending} pending messages for '{aggregate_id}'");
+
+            if pending == 0 {
+                return Ok(results);
+            }
+
             let mut messages = consumer
                 .messages()
                 .await
                 .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
 
-            while let Some(Ok(message)) = messages.next().await {
-                let NatsSerializedEvent {
-                    aggregate_id,
-                    sequence,
-                    aggregate_type,
-                    event_type,
-                    event_version,
-                    payload,
-                    metadata,
-                } = serde_json::from_slice(&message.payload)?;
-                if sequence > last_sequence {
-                    results.push(SerializedEvent::new(
-                        aggregate_id,
-                        sequence,
-                        aggregate_type,
-                        event_type,
-                        event_version,
-                        payload,
-                        metadata,
-                    ));
+            let mut remaining = pending;
+            while let Some(result) = tokio::time::timeout(Duration::from_secs(5), messages.next())
+                .await
+                .map_err(|_| {
+                    PersistenceError::ConnectionError(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "get_last_events timed out",
+                    )))
+                })?
+            {
+                match result {
+                    Ok(message) => {
+                        let NatsSerializedEvent {
+                            aggregate_id,
+                            sequence,
+                            aggregate_type,
+                            event_type,
+                            event_version,
+                            payload,
+                            metadata,
+                        } = serde_json::from_slice(&message.payload)?;
+                        if sequence > last_sequence {
+                            results.push(SerializedEvent::new(
+                                aggregate_id,
+                                sequence,
+                                aggregate_type,
+                                event_type,
+                                event_version,
+                                payload,
+                                metadata,
+                            ));
+                        }
+
+                        message
+                            .ack()
+                            .await
+                            .map_err(PersistenceError::UnknownError)?;
+                    }
+                    Err(e) => {
+                        warn!("get_last_events: error reading message: {e}");
+                        break;
+                    }
                 }
 
-                message
-                    .ack()
-                    .await
-                    .map_err(PersistenceError::UnknownError)?;
+                remaining = remaining.saturating_sub(1);
+                if remaining == 0 {
+                    break;
+                }
             }
         }
 
@@ -417,9 +453,10 @@ impl PersistedEventRepository for NatsEventStore {
         let filter_subject = format!("events.{}.{}", A::TYPE, aggregate_id);
         let found = info.state.subjects.get(&filter_subject);
         if found.is_some() {
+            let consumer_name = format!("stream_events_{}", aggregate_id);
             let consumer = stream
                 .get_or_create_consumer(
-                    "pull",
+                    &consumer_name,
                     pull::OrderedConfig {
                         filter_subject,
                         ..Default::default()
@@ -428,24 +465,29 @@ impl PersistedEventRepository for NatsEventStore {
                 .await
                 .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
 
-            let mut messages = consumer
-                .messages()
-                .await
-                .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
+            let mut pending = consumer.cached_info().num_pending;
+            debug!("stream_events: {pending} pending messages for '{aggregate_id}'");
 
-            tokio::spawn(async move {
-                while let Some(message) = messages.next().await {
-                    if let Ok(message) = message {
-                        if let Ok(NatsSerializedEvent {
-                            aggregate_id,
-                            sequence,
-                            aggregate_type,
-                            event_type,
-                            event_version,
-                            payload,
-                            metadata,
-                        }) = serde_json::from_slice(&message.payload)
+            if pending > 0 {
+                let mut messages = consumer
+                    .messages()
+                    .await
+                    .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
+
+                tokio::spawn(async move {
+                    while let Some(message) = messages.next().await {
+                        if let Ok(message) = message
+                            && let Ok(NatsSerializedEvent {
+                                aggregate_id,
+                                sequence,
+                                aggregate_type,
+                                event_type,
+                                event_version,
+                                payload,
+                                metadata,
+                            }) = serde_json::from_slice(&message.payload)
                         {
+                            let aid = aggregate_id.clone();
                             let e = SerializedEvent::new(
                                 aggregate_id,
                                 sequence,
@@ -456,13 +498,25 @@ impl PersistedEventRepository for NatsEventStore {
                                 metadata,
                             );
 
-                            feed.push(Ok(e)).await.unwrap();
-                            message.ack().await.unwrap();
+                            if feed.push(Ok(e)).await.is_err() {
+                                break;
+                            }
+                            if let Err(e) = message.ack().await {
+                                warn!("stream_events: failed to ack message for '{aid}': {e}");
+                            }
+                        }
+
+                        pending = pending.saturating_sub(1);
+                        if pending == 0 {
+                            break;
                         }
                     }
-                }
-            });
+                    // feed is dropped here, closing the ReplayStream
+                });
+            }
+            // When pending == 0, feed is dropped immediately, closing the stream.
         }
+        // When subject not found, feed is dropped immediately, closing the stream.
 
         Ok(st)
     }
@@ -487,7 +541,7 @@ impl PersistedEventRepository for NatsEventStore {
             .await
             .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
 
-        let mut pending = consumer.cached_info().num_pending;
+        let pending = consumer.cached_info().num_pending;
         info!("retrieving {pending} messages ");
 
         if pending > 0 {
@@ -497,6 +551,7 @@ impl PersistedEventRepository for NatsEventStore {
                 .map_err(|e| PersistenceError::ConnectionError(Box::new(e)))?;
 
             tokio::spawn(async move {
+                let mut remaining = pending;
                 while let Some(message) = messages.next().await {
                     match message {
                         Ok(message) => {
@@ -520,21 +575,27 @@ impl PersistedEventRepository for NatsEventStore {
                                     metadata,
                                 );
 
-                                feed.push(Ok(e)).await.unwrap();
-                                message.ack().await.unwrap();
+                                if feed.push(Ok(e)).await.is_err() {
+                                    break;
+                                }
+                                if let Err(e) = message.ack().await {
+                                    warn!("stream_all_events: failed to ack message: {e}");
+                                }
                             }
                         }
-                        Err(e) => feed
-                            .push(Err(PersistenceError::UnknownError(Box::new(e))))
-                            .await
-                            .unwrap(),
+                        Err(e) => {
+                            let _ = feed
+                                .push(Err(PersistenceError::UnknownError(Box::new(e))))
+                                .await;
+                        }
                     }
 
-                    pending -= 1;
-                    if pending == 0 {
+                    remaining = remaining.saturating_sub(1);
+                    if remaining == 0 {
                         break;
                     }
                 }
+                // feed is dropped here, closing the ReplayStream
             });
         }
 
@@ -554,7 +615,7 @@ mod tests {
         let info: Info = serde_json::from_str(content).unwrap();
         debug!("{info:#?}");
 
-        let content ="{\"type\":\"io.nats.jetstream.api.v1.stream_info_response\",\"total\":0,\"offset\":0,\"limit\":0,\"config\":{\"name\":\"events\",\"subjects\":[\"events.*\"],\"retention\":\"limits\",\"max_consumers\":-1,\"max_msgs\":-1,\"max_bytes\":-1,\"max_age\":0,\"max_msgs_per_subject\":-1,\"max_msg_size\":-1,\"discard\":\"old\",\"storage\":\"file\",\"num_replicas\":1,\"duplicate_window\":120000000000,\"compression\":\"none\",\"allow_direct\":true,\"mirror_direct\":false,\"sealed\":false,\"deny_delete\":false,\"deny_purge\":false,\"allow_rollup_hdrs\":false,\"consumer_limits\":{}},\"created\":\"2024-03-12T09:24:34.51844732Z\",\"state\":{\"messages\":0,\"bytes\":0,\"first_seq\":0,\"first_ts\":\"0001-01-01T00:00:00Z\",\"last_seq\":0,\"last_ts\":\"0001-01-01T00:00:00Z\",\"consumer_count\":0},\"cluster\":{\"name\":\"test-cluster\",\"leader\":\"test-cluster1\"},\"ts\":\"2024-03-12T09:25:53.405004504Z\"}";
+        let content = "{\"type\":\"io.nats.jetstream.api.v1.stream_info_response\",\"total\":0,\"offset\":0,\"limit\":0,\"config\":{\"name\":\"events\",\"subjects\":[\"events.*\"],\"retention\":\"limits\",\"max_consumers\":-1,\"max_msgs\":-1,\"max_bytes\":-1,\"max_age\":0,\"max_msgs_per_subject\":-1,\"max_msg_size\":-1,\"discard\":\"old\",\"storage\":\"file\",\"num_replicas\":1,\"duplicate_window\":120000000000,\"compression\":\"none\",\"allow_direct\":true,\"mirror_direct\":false,\"sealed\":false,\"deny_delete\":false,\"deny_purge\":false,\"allow_rollup_hdrs\":false,\"consumer_limits\":{}},\"created\":\"2024-03-12T09:24:34.51844732Z\",\"state\":{\"messages\":0,\"bytes\":0,\"first_seq\":0,\"first_ts\":\"0001-01-01T00:00:00Z\",\"last_seq\":0,\"last_ts\":\"0001-01-01T00:00:00Z\",\"consumer_count\":0},\"cluster\":{\"name\":\"test-cluster\",\"leader\":\"test-cluster1\"},\"ts\":\"2024-03-12T09:25:53.405004504Z\"}";
         let info: Info = serde_json::from_str(content).unwrap();
         debug!("{info:#?}");
     }
